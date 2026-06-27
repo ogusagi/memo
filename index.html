@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>⚡ 멀티 클라우드 메모장</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app-container">
+        <div class="sidebar">
+            <h3>📋 메모 목록</h3>
+            <button id="new-memo-btn" class="btn primary">+ 새 메모 작성</button>
+            <ul id="memo-list">
+                </ul>
+        </div>
+
+        <div class="main-content">
+            <div class="header-group">
+                <input type="text" id="memo-title" placeholder="메모 제목을 입력하세요...">
+                <button id="save-btn" class="btn success">💾 저장하기</button>
+            </div>
+            
+            <textarea id="memo-area" placeholder="내용을 자유롭게 적으세요 (R2 영상/이미지 링크 등)..."></textarea>
+            <p id="status-msg"></p>
+        </div>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>
