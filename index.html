@@ -1,31 +1,1600 @@
-<!DOCTYPE html>
-<html lang="ko">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>⚡ 멀티 클라우드 메모장</title>
-    <link rel="stylesheet" href="style.css">
-</head>
-<body>
-    <div class="app-container">
-        <div class="sidebar">
-            <h3>📋 메모 목록</h3>
-            <button id="new-memo-btn" class="btn primary">+ 새 메모 작성</button>
-            <ul id="memo-list">
-                </ul>
-        </div>
+/**
+ * 카톡 포인트 시스템 - 메인 Worker (D1 기반)
+ * 기능이 늘어나도 구역만 보고 바로 찾을 수 있도록 큰 구획으로 나눠뒀습니다.
+ *
+ * ⚠️ 2026-07 KV -> D1로 전면 전환
+ *  - Cloudflare KV 무료플랜은 하루 쓰기(put) 1,000회 한도라 활발한 방에서는 금방 소진됨
+ *  - D1(SQL 데이터베이스)은 무료플랜도 월 300만행 쓰기라 훨씬 여유로움
+ *  - 카톡봇 8개 파일, game.html은 이 변경과 무관하게 그대로 사용 가능 (API 응답 형식을 그대로 유지함)
+ *  - 웹 아이디도 GitHub 파일 대신 D1의 web_ids 테이블로 관리하도록 바뀜 (GitHub API 지연 문제도 해결됨)
+ *
+ * 목차
+ *   [0] 공통 유틸 함수 (전적 기록용 recordGameResult(), 관리자 판별 isAdmin() 포함)
+ *   [1] 출석체크 기능      (bot-checkin.js 에서 호출)
+ *   [2] 업다운 게임 기능    (bot-updown.js 에서 호출)
+ *   [3] 전적 조회 기능      (bot-stats.js 에서 호출)
+ *   [4] 슬롯머신 게임      (bot-slot.js 에서 호출)
+ *   [5] 관리자 기능        (bot-admin.js 에서 호출)
+ *   [6] 웹 아이디 조회/변경 (game.html 에서 직접 호출, 초기 아이디는 D1에 수기로 등록)
+ *   [7] 라우터 (URL 경로 -> 함수 연결)
+ *
+ * ⚠️ 식별자 정책 (중요)
+ *  - 사람 구분은 닉네임이 아니라 msg.author.hash (카톡 고유값) 로 합니다.
+ *    -> 닉네임을 바꿔도 포인트가 유지됩니다.
+ *  - 방 구분은 방 이름이 아니라 msg.channelId (방 고유값) 로 합니다.
+ *    -> 방 이름을 바꿔도 같은 방으로 인식됩니다.
+ *  - 닉네임/방이름은 "표시용"으로 데이터에 같이 저장해서, 나중에 D1 콘솔에서
+ *    누구 것인지 사람이 알아볼 수 있게 해둡니다. (최신 채팅 기준으로 계속 갱신됨)
+ *  - 메신저봇 스크립트에서 API 호출 시 room=channelId, user=hash 값을 보내야 합니다.
+ *    (roomName, displayName은 표시용으로 별도 전달)
+ *
+ * ⚠️ 새 게임을 추가할 때 (예: 경마)
+ *  - [2] 업다운처럼 새 구역을 만들고, 그 게임의 승/패가 갈리는 지점마다
+ *    recordGameResult(env, { channelId, hash, displayName, gameType: "horserace",
+ *    result: "win"|"lose", betAmount, profit, detail }) 를 호출하면
+ *    !전적, !전적순위에 자동으로 반영됩니다.
+ *
+ * D1 테이블 구조 (d1/schema.sql 참고)
+ *  users          - 방 안에서의 사람별 포인트 (channel_id, hash) 복합 기본키
+ *  checkins       - 오늘 이미 출석했는지 (channel_id, hash, date) 복합 기본키
+ *  chat_counts    - 하루 채팅 카운트, 보너스 지급용 (channel_id, hash, date) 복합 기본키
+ *  stats          - 게임별 누적 전적 (channel_id, hash, game_type) 복합 기본키
+ *  updown_games   - 진행중인 업다운 게임 상태 (channel_id = gameChannelId)
+ *  web_ids        - 웹 로그인용 아이디 매핑 (web_id 기본키)
+ */
 
-        <div class="main-content">
-            <div class="header-group">
-                <input type="text" id="memo-title" placeholder="메모 제목을 입력하세요...">
-                <button id="save-btn" class="btn success">💾 저장하기</button>
-            </div>
-            
-            <textarea id="memo-area" placeholder="내용을 자유롭게 적으세요 (R2 영상/이미지 링크 등)..."></textarea>
-            <p id="status-msg"></p>
-        </div>
-    </div>
 
-    <script src="script.js"></script>
-</body>
-</html>
+/* ============================================================
+   [0] 공통 유틸 함수 - 여러 기능이 같이 쓰는 것들
+   ============================================================ */
+
+function todayKST() {
+  // KST(UTC+9) 기준 오늘 날짜 yyyy-mm-dd
+  const now = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      // CORS 허용: 웹페이지(game.html, Pages 등 다른 도메인)에서도 이 Worker의 API를 호출할 수 있게 함
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, x-api-token",
+    },
+  });
+}
+
+function checkAuth(request, env) {
+  const token = request.headers.get("x-api-token");
+  return !env.API_TOKEN || token === env.API_TOKEN;
+}
+
+// 조회/게임처럼 "웹페이지에서 호출해도 되는" API 전용 인증.
+// 카톡봇의 API_TOKEN과, 웹페이지 전용의 PUBLIC_API_TOKEN 둘 다 허용함.
+// ⚠️ 관리자 API(지급/차감/강제종료), 웹아이디 등록/변경 API에는 절대 이 함수를 쓰지 말고 checkAuth()만 사용할 것.
+function checkPublicAuth(request, env) {
+  const token = request.headers.get("x-api-token");
+  if (!env.API_TOKEN) return true; // 토큰 설정 자체가 없으면 인증 생략(기존 동작 유지)
+  return token === env.API_TOKEN || (env.PUBLIC_API_TOKEN && token === env.PUBLIC_API_TOKEN);
+}
+
+// ---- 관리자 권한 ----
+// ⚠️ hash는 "사람+방" 조합마다 다르게 생성됩니다 (같은 사람이라도 방이 다르면 hash가 다름).
+// 그래서 특정 사람을 "모든 방에서" 관리자로 쓰려면, 그 사람이 활동하는 방마다
+// 각각의 hash를 알아내서 전부 이 배열에 등록해야 합니다.
+const ADMIN_HASHES = [
+  "3bda09c7dbca2da0fed2699aee3424c9b217a943640cdb294d3ee4bf17bcdd36", // 오구 - A방
+  "15cc1892a138466aebb8d571b4de9535bb55610c51a557de48c1184dd21a91b5", // 오구
+  "48fd5e2980dc473a83aaca176f97654d6d79cf214750a0be25a4c9de2a1c80c8", // 오구
+];
+
+function isAdmin(hash) {
+  return ADMIN_HASHES.includes(hash);
+}
+
+// 방(channelId) 안에서의 유저(hash) 포인트 조회 (모든 기능 공용 지갑)
+// 없으면 0점짜리 신규 행으로 취급 (실제 INSERT는 setUserPoints에서)
+async function getUserPoints(env, channelId, hash) {
+  const row = await env.DB
+    .prepare("SELECT points, display_name, room_name FROM users WHERE channel_id = ? AND hash = ?")
+    .bind(channelId, hash)
+    .first();
+
+  if (!row) {
+    return { points: 0, displayName: "", roomName: "" };
+  }
+  return { points: row.points, displayName: row.display_name, roomName: row.room_name };
+}
+
+// 포인트/표시정보 저장 (있으면 갱신, 없으면 새로 만듦)
+async function setUserPoints(env, channelId, hash, points, displayName, roomName) {
+  await env.DB
+    .prepare(`
+      INSERT INTO users (channel_id, hash, points, display_name, room_name)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash) DO UPDATE SET
+        points = excluded.points,
+        display_name = excluded.display_name,
+        room_name = excluded.room_name
+    `)
+    .bind(channelId, hash, points, displayName || "", roomName || "")
+    .run();
+}
+
+// 닉네임으로 그 방의 유저 찾기 (관리자가 !지급/!차감 등에서 닉네임으로 대상 지목할 때 사용)
+// 동명이인이면 여러 개 반환 (관리자 처리 쪽에서 모호함 판정)
+async function findUserByDisplayName(env, channelId, displayName) {
+  const result = await env.DB
+    .prepare("SELECT hash, points, room_name FROM users WHERE channel_id = ? AND display_name = ?")
+    .bind(channelId, displayName)
+    .all();
+
+  return result.results.map((r) => ({ hash: r.hash, points: r.points, roomName: r.room_name }));
+}
+
+// ---- 전적(게임 통계) 공용 함수 ----
+// 어떤 게임이든 이 함수 하나만 호출하면 개인별 누적 승/패/손익이 쌓입니다.
+// gameType: "updown", "horserace" 등 게임을 구분하는 이름표 (자유롭게 새로 만들어 쓰면 됨)
+// result: "win" | "lose"
+// profit: 그 판에서의 손익 (딴 경우 +, 잃은 경우 음수로 넘기면 됨)
+async function recordGameResult(env, { channelId, hash, gameType, result, profit }) {
+  const winInc = result === "win" ? 1 : 0;
+  const loseInc = result === "win" ? 0 : 1;
+
+  await env.DB
+    .prepare(`
+      INSERT INTO stats (channel_id, hash, game_type, win, lose, profit)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash, game_type) DO UPDATE SET
+        win = win + excluded.win,
+        lose = lose + excluded.lose,
+        profit = profit + excluded.profit
+    `)
+    .bind(channelId, hash, gameType, winInc, loseInc, profit)
+    .run();
+}
+
+// 그 사람의 전체 게임 통계(모든 game_type 합산)를 조회
+async function getOverallStats(env, channelId, hash) {
+  const result = await env.DB
+    .prepare("SELECT game_type, win, lose, profit FROM stats WHERE channel_id = ? AND hash = ?")
+    .bind(channelId, hash)
+    .all();
+
+  if (result.results.length === 0) return null;
+
+  const byGame = {};
+  let totalWin = 0, totalLose = 0, totalProfit = 0;
+
+  for (const row of result.results) {
+    byGame[row.game_type] = { win: row.win, lose: row.lose, profit: row.profit };
+    totalWin += row.win;
+    totalLose += row.lose;
+    totalProfit += row.profit;
+  }
+
+  return { totalWin, totalLose, totalProfit, byGame };
+}
+
+
+/* ============================================================
+   [1] 출석체크 + 채팅 카운트 보너스 기능
+   담당 봇: bot-checkin.js
+   엔드포인트: POST /checkin, GET /ranking, GET /points
+
+   채팅 카운트 보너스 규칙
+    - 하루 동안, 그 방에서 CHAT_COUNT_MIN_LENGTH자 이상인 메시지만 카운트
+    - 카운트가 50, 100, 150, 200... (CHAT_COUNT_BONUS_INTERVAL 배수)에 도달할 때마다 CHAT_COUNT_BONUS_POINTS 지급
+    - 한 번 지급된 구간은 다시 지급 안 됨 (last_bonus_tier로 방지: 구간이 순서대로만 올라가므로
+      "마지막으로 받은 구간"만 기억하면 중복 지급을 막을 수 있음)
+   ============================================================ */
+
+const CHECKIN_POINTS = 10; // 하루 첫 채팅 시 지급 포인트 (여기 숫자만 바꾸면 지급량 변경됨)
+
+const CHAT_COUNT_MIN_LENGTH = 3;      // 이 글자수 이상인 메시지만 카운트 (도배 방지)
+const CHAT_COUNT_BONUS_INTERVAL = 50; // 몇 회마다 보너스를 줄지 (50, 100, 150...)
+const CHAT_COUNT_BONUS_POINTS = 10;   // 구간 도달 시 지급 포인트
+
+async function handleCheckin(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+  const roomName = (body.roomName || "").trim();
+  const messageLength = Number(body.messageLength) || 0; // 메신저봇이 보낸 메시지 길이
+
+  if (!channelId || !hash) {
+    return jsonResponse({ ok: false, error: "channelId, hash는 필수입니다" }, 400);
+  }
+
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const date = todayKST();
+
+  // ---- 출석체크 처리 ----
+  const already = await env.DB
+    .prepare("SELECT 1 FROM checkins WHERE channel_id = ? AND hash = ? AND date = ?")
+    .bind(channelId, hash, date)
+    .first();
+
+  const { points } = await getUserPoints(env, channelId, hash);
+  let currentPoints = points;
+
+  if (!already) {
+    currentPoints = points + CHECKIN_POINTS;
+    await env.DB
+      .prepare("INSERT INTO checkins (channel_id, hash, date) VALUES (?, ?, ?)")
+      .bind(channelId, hash, date)
+      .run();
+  }
+
+  // ---- 채팅 카운트 보너스 처리 ----
+  let chatBonus = 0;
+  let newChatCount = 0;
+
+  if (messageLength >= CHAT_COUNT_MIN_LENGTH) {
+    const chatRow = await env.DB
+      .prepare("SELECT count, last_bonus_tier FROM chat_counts WHERE channel_id = ? AND hash = ? AND date = ?")
+      .bind(channelId, hash, date)
+      .first();
+
+    const prevCount = chatRow ? chatRow.count : 0;
+    const lastBonusTier = chatRow ? chatRow.last_bonus_tier : 0;
+    newChatCount = prevCount + 1;
+
+    // 지금 카운트가 보너스 구간(50의 배수)에 딱 도달했고, 아직 그 구간 보너스를 못 받았으면 지급
+    let newBonusTier = lastBonusTier;
+    if (newChatCount % CHAT_COUNT_BONUS_INTERVAL === 0 && newChatCount > lastBonusTier) {
+      chatBonus = CHAT_COUNT_BONUS_POINTS;
+      newBonusTier = newChatCount;
+      currentPoints += chatBonus;
+    }
+
+    await env.DB
+      .prepare(`
+        INSERT INTO chat_counts (channel_id, hash, date, count, last_bonus_tier)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(channel_id, hash, date) DO UPDATE SET
+          count = excluded.count,
+          last_bonus_tier = excluded.last_bonus_tier
+      `)
+      .bind(channelId, hash, date, newChatCount, newBonusTier)
+      .run();
+  }
+
+  // ---- 포인트 저장 (출석/보너스 합산된 최종값) ----
+  await setUserPoints(env, channelId, hash, currentPoints, displayName, roomName);
+
+  return jsonResponse({
+    ok: true,
+    firstToday: !already,
+    displayName,
+    roomName,
+    userPoints: currentPoints,
+    chatCount: newChatCount,
+    chatBonus, // 0이 아니면 이번 메시지로 보너스 구간 달성한 것
+  });
+}
+
+async function handleRanking(request, env, url) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const channelId = String(url.searchParams.get("channelId") || "").trim();
+
+  if (!channelId) {
+    return jsonResponse({ ok: false, error: "channelId 파라미터가 필요합니다" }, 400);
+  }
+
+  const result = await env.DB
+    .prepare("SELECT display_name, points FROM users WHERE channel_id = ? ORDER BY points DESC LIMIT 20")
+    .bind(channelId)
+    .all();
+
+  const ranking = result.results.map((r) => ({
+    displayName: r.display_name || "(알 수 없음)",
+    points: r.points,
+  }));
+
+  return jsonResponse({ ok: true, channelId, ranking });
+}
+
+// 본인 포인트만 조회: !포인트
+async function handleMyPoints(request, env, url) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const channelId = String(url.searchParams.get("channelId") || "").trim();
+  const hash = (url.searchParams.get("hash") || "").trim();
+
+  if (!channelId || !hash) {
+    return jsonResponse({ ok: false, error: "channelId, hash가 필요합니다" }, 400);
+  }
+
+  const { points, displayName } = await getUserPoints(env, channelId, hash);
+
+  return jsonResponse({ ok: true, displayName, points });
+}
+
+
+/* ============================================================
+   [2] 업다운 게임 기능
+   담당 봇: bot-updown.js
+   엔드포인트: POST /updown/start, POST /updown/guess
+
+   규칙
+    - !업다운 {포인트} 로 시작. 1~100 사이 숫자를 맞히는 게임.
+    - 시작한 사람만 그 방에서 진행중인 게임에 참여 가능 (다른 사람 숫자는 무시)
+    - 최대 7번 시도. 맞히면 시도 횟수에 따라 건 포인트의 배율만큼 지급.
+    - 7번 안에 못 맞히면 건 포인트 몰수.
+    - 게임 진행중엔 다른 사람이 새로 시작 불가.
+    - 보유 포인트보다 많이 걸려고 하면 시작 거부.
+   ============================================================ */
+
+const UPDOWN_MAX_NUMBER = 100;               // 숫자 범위 (1 ~ 이 값)
+const UPDOWN_MAX_ATTEMPTS = 7;               // 최대 시도 횟수
+const UPDOWN_MULTIPLIERS = [6, 3, 2, 1.8, 1.5, 1.2, 1]; // 1회차~7회차 배율 (배열 순서 = 시도 순서)
+const UPDOWN_TIMEOUT_MS = 60 * 1000;         // 마지막 시도로부터 이 시간(ms) 안에 응답 없으면 시간초과 처리
+
+// 게임 시작: !업다운 {포인트}
+async function handleUpdownStart(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+  const roomName = (body.roomName || "").trim();
+  const bet = Number(body.bet);
+  // gameChannelId: 게임 "진행상태"를 구분하는 채널. 안 넘기면 channelId를 그대로 씀(카톡 기존 동작 그대로).
+  // 웹페이지처럼 카톡방과 별개로 게임을 진행시키고 싶을 때만 다른 값(예: "web:yj001")을 넘기면 됨.
+  // 포인트(users 테이블)는 항상 channelId+hash 기준이라 이 값과 무관하게 공유됨.
+  const gameChannelId = (body.gameChannelId || channelId).trim();
+
+  if (!channelId || !hash || !bet || bet <= 0) {
+    return jsonResponse({ ok: false, error: "channelId, hash, bet(양수)이 필요합니다" }, 400);
+  }
+
+  const existing = await env.DB
+    .prepare("SELECT * FROM updown_games WHERE channel_id = ?")
+    .bind(gameChannelId)
+    .first();
+
+  if (existing) {
+    const timedOut = Date.now() - existing.last_action_at > UPDOWN_TIMEOUT_MS;
+
+    if (!timedOut) {
+      return jsonResponse({
+        ok: false,
+        error: "already_playing",
+        starterName: existing.starter_name,
+        message: `이미 ${existing.starter_name}님이 게임 진행중이에요. 끝날 때까지 기다려주세요.`,
+      });
+    }
+    // 시간초과된 이전 게임이면 몰수 처리 후 새 게임으로 덮어씀
+    const { points: prevPoints, displayName: prevName, roomName: prevRoom } =
+      await getUserPoints(env, existing.owner_channel_id, existing.starter_hash);
+    const afterForfeit = Math.max(0, prevPoints - existing.bet);
+    await setUserPoints(env, existing.owner_channel_id, existing.starter_hash, afterForfeit, prevName, prevRoom);
+  }
+
+  const { points } = await getUserPoints(env, channelId, hash);
+
+  if (bet > points) {
+    return jsonResponse({
+      ok: false,
+      error: "insufficient_points",
+      currentPoints: points,
+      message: `포인트가 부족해요. 현재 ${points}점 보유중이에요.`,
+    });
+  }
+
+  const answer = Math.floor(Math.random() * UPDOWN_MAX_NUMBER) + 1;
+
+  await env.DB
+    .prepare(`
+      INSERT INTO updown_games (channel_id, starter_hash, starter_name, owner_channel_id, answer, bet, attempts, last_action_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+      ON CONFLICT(channel_id) DO UPDATE SET
+        starter_hash = excluded.starter_hash,
+        starter_name = excluded.starter_name,
+        owner_channel_id = excluded.owner_channel_id,
+        answer = excluded.answer,
+        bet = excluded.bet,
+        attempts = 0,
+        last_action_at = excluded.last_action_at
+    `)
+    .bind(gameChannelId, hash, displayName, channelId, answer, bet, Date.now())
+    .run();
+
+  // 표시용 정보 최신화 (포인트는 그대로, displayName/roomName만 갱신)
+  await setUserPoints(env, channelId, hash, points, displayName, roomName);
+
+  return jsonResponse({
+    ok: true,
+    started: true,
+    displayName,
+    bet,
+    currentPoints: points,
+    maxAttempts: UPDOWN_MAX_ATTEMPTS,
+  });
+}
+
+// 숫자 추측 제출
+async function handleUpdownGuess(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const hash = (body.hash || "").trim();
+  const guess = Number(body.guess);
+  const requestChannelId = String(body.channelId || "").trim();
+  const gameChannelId = (body.gameChannelId || requestChannelId).trim();
+
+  if (!gameChannelId || !hash || !Number.isFinite(guess)) {
+    return jsonResponse({ ok: false, error: "channelId, hash, guess가 필요합니다" }, 400);
+  }
+
+  const game = await env.DB
+    .prepare("SELECT * FROM updown_games WHERE channel_id = ?")
+    .bind(gameChannelId)
+    .first();
+
+  if (!game) {
+    // 진행중인 게임 없음 -> 조용히 무시하라는 의미로 noGame 신호
+    return jsonResponse({ ok: true, noGame: true });
+  }
+
+  if (game.starter_hash !== hash) {
+    // 시작한 사람이 아니면 무시
+    return jsonResponse({ ok: true, notParticipant: true });
+  }
+
+  // 포인트는 항상 게임 시작 시점에 저장해둔 실제 channelId를 기준으로 함 (gameChannelId와 무관하게 공유되도록)
+  const channelId = game.owner_channel_id;
+
+  // 시간초과 체크: 마지막 행동으로부터 UPDOWN_TIMEOUT_MS 넘었으면 취소 + 몰수 처리
+  if (Date.now() - game.last_action_at > UPDOWN_TIMEOUT_MS) {
+    const { points, displayName, roomName } = await getUserPoints(env, channelId, hash);
+    const newPoints = Math.max(0, points - game.bet);
+    await setUserPoints(env, channelId, hash, newPoints, displayName, roomName);
+    await env.DB.prepare("DELETE FROM updown_games WHERE channel_id = ?").bind(gameChannelId).run();
+
+    await recordGameResult(env, {
+      channelId, hash, gameType: "updown", result: "lose", profit: -game.bet,
+    });
+
+    return jsonResponse({ ok: true, result: "timeout", bet: game.bet, newPoints });
+  }
+
+  const attempts = game.attempts + 1;
+  const lastActionAt = Date.now();
+
+  if (guess === game.answer) {
+    // 정답!
+    const multiplier = UPDOWN_MULTIPLIERS[attempts - 1] || 1;
+    const reward = Math.round(game.bet * multiplier) - game.bet; // 순수익 = 받은돈(반올림) - 건돈
+
+    const { points, displayName, roomName } = await getUserPoints(env, channelId, hash);
+    const newPoints = points + reward;
+    await setUserPoints(env, channelId, hash, newPoints, displayName, roomName);
+    await env.DB.prepare("DELETE FROM updown_games WHERE channel_id = ?").bind(gameChannelId).run();
+
+    await recordGameResult(env, {
+      channelId, hash, gameType: "updown", result: "win", profit: reward,
+    });
+
+    return jsonResponse({
+      ok: true, result: "correct", attempts, multiplier, bet: game.bet, reward, newPoints,
+    });
+  }
+
+  if (attempts >= UPDOWN_MAX_ATTEMPTS) {
+    // 실패, 건 포인트 몰수
+    const { points, displayName, roomName } = await getUserPoints(env, channelId, hash);
+    const newPoints = Math.max(0, points - game.bet);
+    await setUserPoints(env, channelId, hash, newPoints, displayName, roomName);
+    await env.DB.prepare("DELETE FROM updown_games WHERE channel_id = ?").bind(gameChannelId).run();
+
+    await recordGameResult(env, {
+      channelId, hash, gameType: "updown", result: "lose", profit: -game.bet,
+    });
+
+    return jsonResponse({
+      ok: true, result: "lose", attempts, answer: game.answer, bet: game.bet, newPoints,
+    });
+  }
+
+  // 계속 진행: 업/다운 알려주기 (attempts, last_action_at 갱신)
+  await env.DB
+    .prepare("UPDATE updown_games SET attempts = ?, last_action_at = ? WHERE channel_id = ?")
+    .bind(attempts, lastActionAt, gameChannelId)
+    .run();
+
+  return jsonResponse({
+    ok: true,
+    result: guess < game.answer ? "up" : "down",
+    attempts,
+    remaining: UPDOWN_MAX_ATTEMPTS - attempts,
+  });
+}
+
+
+/* ============================================================
+   [3] 전적(게임 통계) 조회 기능
+   담당 봇: bot-stats.js
+   엔드포인트: GET /stats, GET /stats/ranking
+
+   참고: 실제 승/패 기록은 각 게임 로직(예: [2] 업다운) 안에서
+   recordGameResult()를 호출해서 쌓입니다. 새 게임을 추가할 때도
+   그 게임의 승/패 처리 지점에서 recordGameResult()만 호출하면
+   여기 조회 기능에 자동으로 반영됩니다.
+   ============================================================ */
+
+// 개인 전적 조회: !전적
+async function handleStats(request, env, url) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const channelId = String(url.searchParams.get("channelId") || "").trim();
+  const hash = (url.searchParams.get("hash") || "").trim();
+
+  if (!channelId || !hash) {
+    return jsonResponse({ ok: false, error: "channelId, hash가 필요합니다" }, 400);
+  }
+
+  const stats = await getOverallStats(env, channelId, hash);
+
+  if (!stats) {
+    return jsonResponse({ ok: true, hasRecord: false });
+  }
+
+  return jsonResponse({ ok: true, hasRecord: true, stats });
+}
+
+// 방 전체 손익 순위 조회: !전적순위
+async function handleStatsRanking(request, env, url) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const channelId = String(url.searchParams.get("channelId") || "").trim();
+
+  if (!channelId) {
+    return jsonResponse({ ok: false, error: "channelId 파라미터가 필요합니다" }, 400);
+  }
+
+  // 사람별로 게임 종류를 합산해서 총 손익 기준으로 정렬
+  const result = await env.DB
+    .prepare(`
+      SELECT
+        u.display_name AS display_name,
+        COALESCE(SUM(s.win), 0) AS total_win,
+        COALESCE(SUM(s.lose), 0) AS total_lose,
+        COALESCE(SUM(s.profit), 0) AS total_profit
+      FROM stats s
+      JOIN users u ON u.channel_id = s.channel_id AND u.hash = s.hash
+      WHERE s.channel_id = ?
+      GROUP BY s.hash
+      ORDER BY total_profit DESC
+      LIMIT 20
+    `)
+    .bind(channelId)
+    .all();
+
+  const ranking = result.results.map((r) => ({
+    displayName: r.display_name || "(알 수 없음)",
+    totalWin: r.total_win,
+    totalLose: r.total_lose,
+    totalProfit: r.total_profit,
+  }));
+
+  return jsonResponse({ ok: true, channelId, ranking });
+}
+
+
+/* ============================================================
+   [4] 슬롯머신 게임
+   담당 봇: bot-slot.js
+   엔드포인트: POST /slot/spin
+
+   규칙
+    - !슬롯 {포인트} 로 즉시 실행 (업다운과 달리 진행중 상태 없이 한 번에 결과가 나옴)
+    - 5개 기호 중 3개를 랜덤으로 뽑아서, 3개가 전부 같으면 그 기호의 배율만큼 지급
+    - 기호별 등장 확률은 균등하지 않고 가중치(weight) 기반. 낮은 배율일수록 자주, 높은 배율일수록 희귀하게 나오도록 설계됨
+    - 3개가 다르면 건 포인트 몰수
+    - 다른 사람과 동시에 사용해도 서로 영향 없음 (업다운처럼 방을 점유하지 않음)
+   ============================================================ */
+
+// 기호별 배율과 가중치.
+// weight가 클수록 그 기호가 자주 나옴 (아래는 저배율 위주로 자주 터지고, 고배율은 희귀하게 나오도록 설계됨)
+const SLOT_SYMBOLS = [
+  { symbol: "🍒", multiplier: 1.2, weight: 70 },
+  { symbol: "🍋", multiplier: 1.5, weight: 30 },
+  { symbol: "🍿", multiplier: 2, weight: 15 },
+  { symbol: "🍇", multiplier: 5, weight: 7 },
+  { symbol: "💎", multiplier: 10, weight: 4 },
+];
+
+const SLOT_TOTAL_WEIGHT = SLOT_SYMBOLS.reduce((sum, s) => sum + s.weight, 0);
+
+function spinOneReel() {
+  let r = Math.random() * SLOT_TOTAL_WEIGHT;
+  for (const s of SLOT_SYMBOLS) {
+    if (r < s.weight) return s;
+    r -= s.weight;
+  }
+  return SLOT_SYMBOLS[SLOT_SYMBOLS.length - 1]; // 부동소수점 오차 대비 안전망
+}
+
+async function handleSlotSpin(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+  const bet = Number(body.bet);
+
+  if (!channelId || !hash || !bet || bet <= 0) {
+    return jsonResponse({ ok: false, error: "channelId, hash, bet(양수)이 필요합니다" }, 400);
+  }
+
+  const { points, roomName } = await getUserPoints(env, channelId, hash);
+
+  if (bet > points) {
+    return jsonResponse({
+      ok: false,
+      error: "insufficient_points",
+      currentPoints: points,
+      message: `포인트가 부족해요. 현재 ${points}점 보유중이에요.`,
+    });
+  }
+
+  // 3개 릴 돌리기
+  const reels = [spinOneReel(), spinOneReel(), spinOneReel()];
+  const isWin = reels[0].symbol === reels[1].symbol && reels[1].symbol === reels[2].symbol;
+
+  let newPoints;
+  let reward = 0;
+  let multiplier = 0;
+
+  if (isWin) {
+    multiplier = reels[0].multiplier;
+    reward = Math.round(bet * multiplier) - bet; // 순수익 = 받은돈(반올림) - 건돈
+    newPoints = points + reward;
+  } else {
+    reward = -bet;
+    newPoints = Math.max(0, points - bet);
+  }
+
+  await setUserPoints(env, channelId, hash, newPoints, displayName, roomName);
+
+  await recordGameResult(env, {
+    channelId, hash, gameType: "slot", result: isWin ? "win" : "lose", profit: reward,
+  });
+
+  return jsonResponse({
+    ok: true,
+    reels: reels.map((r) => r.symbol),
+    isWin,
+    multiplier,
+    bet,
+    reward,
+    newPoints,
+  });
+}
+
+
+/* ============================================================
+   [4.5] 포인트 송금 기능
+   담당 봇: bot-transfer.js
+   엔드포인트: POST /transfer
+
+   - 같은 channel_id(방) 안에서만 송금 가능
+   - 받는 사람은 display_name으로 지정. 그 방에 없는 이름이면 실패.
+   - 동명이인이 있으면 모호하므로 실패 (관리자 지급/차감과 동일한 정책)
+   - 자기 자신에게는 송금 불가
+   - 수수료 2%는 올림 처리 후 그냥 소멸 (받는 사람 지갑에도, 다른 어디에도 안 들어감)
+     예: 10000 송금 → 수수료 200 소멸 → 상대는 9800 받음
+   ============================================================ */
+
+const TRANSFER_FEE_RATE = 0.02; // 송금 수수료율 (2%). 소수점은 올림 처리.
+
+// 포인트 송금: !포인트송금 {닉네임} {포인트}
+async function handleTransfer(request, env) {
+  if (!checkAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const senderHash = (body.senderHash || "").trim();
+  const senderName = (body.senderName || "").trim();
+  const targetName = (body.targetName || "").trim();
+  const amount = Number(body.amount);
+
+  if (!channelId || !senderHash || !targetName || !Number.isFinite(amount) || amount <= 0) {
+    return jsonResponse({ ok: false, error: "channelId, senderHash, targetName, amount(양수)가 필요합니다" }, 400);
+  }
+
+  if (!Number.isInteger(amount)) {
+    return jsonResponse({ ok: false, error: "invalid_amount", message: "포인트는 정수만 가능해요." });
+  }
+
+  // 받는 사람 찾기 (같은 방 안에서만)
+  const candidates = await findUserByDisplayName(env, channelId, targetName);
+
+  if (candidates.length === 0) {
+    return jsonResponse({
+      ok: false,
+      error: "user_not_found",
+      message: `'${targetName}'님을 이 방에서 찾을 수 없어요. (아직 한 번도 채팅한 적 없으면 기록이 없어요)`,
+    });
+  }
+
+  if (candidates.length > 1) {
+    return jsonResponse({
+      ok: false,
+      error: "ambiguous",
+      message: `'${targetName}'이라는 이름이 ${candidates.length}명이라 특정할 수 없어요.`,
+    });
+  }
+
+  const target = candidates[0];
+
+  if (target.hash === senderHash) {
+    return jsonResponse({ ok: false, error: "self_transfer", message: "자기 자신에게는 송금할 수 없어요." });
+  }
+
+  // 보내는 사람 잔액 확인
+  const sender = await getUserPoints(env, channelId, senderHash);
+
+  if (sender.points < amount) {
+    return jsonResponse({
+      ok: false,
+      error: "insufficient_points",
+      message: `포인트가 부족해요. (보유: ${sender.points}점, 필요: ${amount}점)`,
+    });
+  }
+
+  const fee = Math.ceil(amount * TRANSFER_FEE_RATE);
+  const received = amount - fee;
+
+  const newSenderPoints = sender.points - amount;
+  const newTargetPoints = target.points + received;
+
+  // 두 계정 갱신을 batch로 묶어 원자적으로 처리 (동시성 문제 방지)
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO users (channel_id, hash, points, display_name, room_name)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash) DO UPDATE SET points = excluded.points, display_name = excluded.display_name
+    `).bind(channelId, senderHash, newSenderPoints, senderName || sender.displayName || "", sender.roomName || ""),
+    env.DB.prepare(`
+      INSERT INTO users (channel_id, hash, points, display_name, room_name)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash) DO UPDATE SET points = excluded.points
+    `).bind(channelId, target.hash, newTargetPoints, targetName, target.roomName || ""),
+  ]);
+
+  return jsonResponse({
+    ok: true,
+    targetName,
+    amount,
+    fee,
+    received,
+    senderAfterPoints: newSenderPoints,
+    targetAfterPoints: newTargetPoints,
+  });
+}
+
+
+/* ============================================================
+   [4.6] 룰렛 게임 (game.html 전용, 카톡 명령어는 없음)
+   엔드포인트: POST /roulette/spin
+
+   - 유럽식 룰렛(0~36, 37칸). 카톡 텍스트로는 표현이 어려워 웹 전용으로만 제공.
+   - 한 번에 여러 칸에 동시 배팅 가능 (숫자 + 색 + 홀짝 등 조합 배팅)
+   - 배팅 종류별 배율은 실제 카지노보다 낮춰서 슬롯/업다운과 비슷한 손익 기대값으로 맞춤:
+     숫자(스트레이트) x16 (적중 1/37, 기대손익 -57%), 색/홀짝/하이로우 x1.9 (적중 18/37, 기대손익 -8%),
+     더즌(12개씩 3구간) x2.6 (적중 12/37, 기대손익 -16%)
+   - 배팅 총액이 보유 포인트를 넘으면 거부. 여러 배팅이 동시에 적중 가능(예: 숫자+색 둘 다 맞음)
+   ============================================================ */
+
+const ROULETTE_MAX_NUMBER = 36; // 0 ~ 36
+const ROULETTE_RED_NUMBERS = new Set([
+  1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36,
+]); // 나머지 1~36 중 이 집합에 없는 숫자는 검정. 0은 색 배팅 대상 아님(그린 취급).
+
+const ROULETTE_MULTIPLIERS = {
+  number: 16,   // 스트레이트업: 정확한 숫자 하나
+  color: 1.9,   // red | black
+  oddeven: 1.9, // odd | even (0은 둘 다 해당 없음 -> 자동 실패)
+  highlow: 1.9, // low(1-18) | high(19-36)
+  dozen: 2.6,   // first(1-12) | second(13-24) | third(25-36)
+};
+
+function rouletteColorOf(n) {
+  if (n === 0) return "green";
+  return ROULETTE_RED_NUMBERS.has(n) ? "red" : "black";
+}
+
+// 배팅 한 건이 결과 숫자에 적중했는지 판정
+function rouletteCheckWin(bet, result) {
+  switch (bet.type) {
+    case "number":
+      return Number(bet.value) === result;
+    case "color":
+      return rouletteColorOf(result) === bet.value;
+    case "oddeven":
+      if (result === 0) return false;
+      return (result % 2 === 0 ? "even" : "odd") === bet.value;
+    case "highlow":
+      if (result === 0) return false;
+      return (result <= 18 ? "low" : "high") === bet.value;
+    case "dozen":
+      if (result === 0) return false;
+      if (bet.value === "first") return result >= 1 && result <= 12;
+      if (bet.value === "second") return result >= 13 && result <= 24;
+      if (bet.value === "third") return result >= 25 && result <= 36;
+      return false;
+    default:
+      return false;
+  }
+}
+
+async function handleRouletteSpin(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+  const bets = Array.isArray(body.bets) ? body.bets : [];
+
+  if (!channelId || !hash || bets.length === 0) {
+    return jsonResponse({ ok: false, error: "channelId, hash, bets(1개 이상)가 필요합니다" }, 400);
+  }
+  if (bets.length > 50) {
+    return jsonResponse({ ok: false, error: "too_many_bets", message: "한 번에 걸 수 있는 배팅 수를 초과했어요." });
+  }
+
+  // 배팅 유효성 검사 (형식이 이상하면 통째로 거부)
+  for (const bet of bets) {
+    const amount = Number(bet.amount);
+    if (!Number.isInteger(amount) || amount <= 0) {
+      return jsonResponse({ ok: false, error: "invalid_bet", message: "배팅 금액은 1 이상의 정수여야 해요." });
+    }
+    if (!ROULETTE_MULTIPLIERS[bet.type]) {
+      return jsonResponse({ ok: false, error: "invalid_bet", message: `알 수 없는 배팅 종류예요: ${bet.type}` });
+    }
+    if (bet.type === "number") {
+      const n = Number(bet.value);
+      if (!Number.isInteger(n) || n < 0 || n > ROULETTE_MAX_NUMBER) {
+        return jsonResponse({ ok: false, error: "invalid_bet", message: "숫자 배팅 값은 0~36 사이여야 해요." });
+      }
+    }
+  }
+
+  const totalBet = bets.reduce((sum, b) => sum + Number(b.amount), 0);
+
+  const { points, roomName } = await getUserPoints(env, channelId, hash);
+
+  if (totalBet > points) {
+    return jsonResponse({
+      ok: false,
+      error: "insufficient_points",
+      currentPoints: points,
+      message: `포인트가 부족해요. 배팅 총액 ${totalBet}점, 보유 ${points}점.`,
+    });
+  }
+
+  const result = Math.floor(Math.random() * (ROULETTE_MAX_NUMBER + 1)); // 0~36
+
+  let totalReward = 0; // 순수익 합계 (양수면 이득, 음수면 손실)
+  const betResults = bets.map((bet) => {
+    const amount = Number(bet.amount);
+    const won = rouletteCheckWin(bet, result);
+    const multiplier = ROULETTE_MULTIPLIERS[bet.type];
+    const profit = won ? Math.round(amount * multiplier) - amount : -amount;
+    totalReward += profit;
+    return { type: bet.type, value: bet.value, amount, won, multiplier, profit };
+  });
+
+  const newPoints = Math.max(0, points + totalReward);
+  const isOverallWin = totalReward > 0;
+
+  await setUserPoints(env, channelId, hash, newPoints, displayName, roomName);
+
+  await recordGameResult(env, {
+    channelId, hash, gameType: "roulette", result: isOverallWin ? "win" : "lose", profit: totalReward,
+  });
+
+  return jsonResponse({
+    ok: true,
+    result,
+    color: rouletteColorOf(result),
+    bets: betResults,
+    totalBet,
+    totalReward,
+    newPoints,
+  });
+}
+
+
+/* ============================================================
+   [4.7] 하이로우 카드게임 (game.html 전용, 카톡 명령어는 없음)
+   엔드포인트: POST /hilo/start, POST /hilo/guess, POST /hilo/cashout
+
+   - 52장(무늬 무관, 1~13 각 4장) 중 매 라운드 새로 섞어서 진행
+   - 다음 카드가 지금 카드보다 high(큼)/low(작음)인지 배팅. 같은 숫자면 무승부=패배 취급
+   - 배율 = max((51/적중장수) × 0.85, 1.03), 반올림 소수 2자리
+     -> 맞히기 쉬운 방향일수록 배율 낮고, 어려운 방향일수록 배율 높음(실제 카지노 하이로우와 동일한 원리)
+   - 정확히 결정된 승부(카드가 1일 때 low, 13일 때 high)는 배팅 자체를 막음
+   - 단계 제한 없이 계속 진행 가능. 언제든 회수(cash out)해서 그동안 누적된 배율만큼 배당 받고 종료
+   - 진행 상태는 서버(D1의 hilo_games)가 들고 있음 - 클라이언트가 누적배율을 조작해서 보낼 수 없도록
+   ============================================================ */
+
+const HILO_HOUSE_MARGIN = 0.85;
+const HILO_MIN_MULTIPLIER = 1.03;
+
+// 카드 하나 랜덤 뽑기 (1~13, 무늬 무관이라 그냥 랭크만 다룸)
+function hiloDrawCard() {
+  return Math.floor(Math.random() * 13) + 1;
+}
+
+// direction(high/low)으로 이길 수 있는 카드 장수 (52장 기준, 방금 나온 카드 1장 제외한 51장 중)
+function hiloWinCount(currentCard, direction) {
+  const higherRanks = 13 - currentCard;
+  const lowerRanks = currentCard - 1;
+  return (direction === "high" ? higherRanks : lowerRanks) * 4;
+}
+
+// 배율 계산. 승산이 0(배팅 불가능한 방향)이면 null 반환
+function hiloMultiplierFor(currentCard, direction) {
+  const count = hiloWinCount(currentCard, direction);
+  if (count === 0) return null;
+  const raw = (51 / count) * HILO_HOUSE_MARGIN;
+  return Math.max(Math.round(raw * 100) / 100, HILO_MIN_MULTIPLIER);
+}
+
+// 하이로우 시작: 새 게임 생성, 카드 1장 공개, 배팅액 차감
+async function handleHiloStart(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+  const bet = Number(body.bet);
+
+  if (!channelId || !hash || !Number.isInteger(bet) || bet <= 0) {
+    return jsonResponse({ ok: false, error: "channelId, hash, bet(양의 정수)가 필요합니다" }, 400);
+  }
+
+  const existing = await env.DB
+    .prepare("SELECT * FROM hilo_games WHERE channel_id = ? AND hash = ?")
+    .bind(channelId, hash)
+    .first();
+  if (existing) {
+    return jsonResponse({
+      ok: false,
+      error: "already_playing",
+      message: "이미 진행 중인 하이로우 게임이 있어요. 먼저 끝내주세요.",
+    });
+  }
+
+  const { points, roomName } = await getUserPoints(env, channelId, hash);
+  if (bet > points) {
+    return jsonResponse({
+      ok: false,
+      error: "insufficient_points",
+      currentPoints: points,
+      message: `포인트가 부족해요. (보유: ${points}점, 필요: ${bet}점)`,
+    });
+  }
+
+  const card = hiloDrawCard();
+  const now = Date.now();
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO users (channel_id, hash, points, display_name, room_name)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash) DO UPDATE SET points = excluded.points, display_name = excluded.display_name
+    `).bind(channelId, hash, points - bet, displayName || "", roomName || ""),
+    env.DB.prepare(`
+      INSERT INTO hilo_games (channel_id, hash, bet, current_card, cumulative_multiplier, rounds, last_action_at)
+      VALUES (?, ?, ?, ?, 1, 0, ?)
+    `).bind(channelId, hash, bet, card, now),
+  ]);
+
+  return jsonResponse({
+    ok: true,
+    card,
+    bet,
+    cumulativeMultiplier: 1,
+    rounds: 0,
+    highMultiplier: hiloMultiplierFor(card, "high"),
+    lowMultiplier: hiloMultiplierFor(card, "low"),
+    pointsAfterBet: points - bet,
+  });
+}
+
+// 다음 카드 예측: high 또는 low 선택 -> 맞으면 배율 누적하고 계속, 틀리면 게임 종료(몰수)
+async function handleHiloGuess(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const direction = body.direction === "low" ? "low" : (body.direction === "high" ? "high" : null);
+
+  if (!channelId || !hash || !direction) {
+    return jsonResponse({ ok: false, error: "channelId, hash, direction(high|low)이 필요합니다" }, 400);
+  }
+
+  const game = await env.DB
+    .prepare("SELECT * FROM hilo_games WHERE channel_id = ? AND hash = ?")
+    .bind(channelId, hash)
+    .first();
+  if (!game) {
+    return jsonResponse({ ok: false, error: "no_game", message: "진행 중인 게임이 없어요. 먼저 시작해주세요." });
+  }
+
+  const roundMultiplier = hiloMultiplierFor(game.current_card, direction);
+  if (roundMultiplier === null) {
+    return jsonResponse({ ok: false, error: "invalid_direction", message: "그 방향은 배팅할 수 없는 카드예요." });
+  }
+
+  const nextCard = hiloDrawCard();
+  const isHigher = nextCard > game.current_card;
+  const isLower = nextCard < game.current_card;
+  const isPush = nextCard === game.current_card; // 같은 숫자(무승부) - 승패 안 매기고 그대로 계속 진행
+  const won = direction === "high" ? isHigher : isLower;
+
+  if (isPush) {
+    await env.DB
+      .prepare("UPDATE hilo_games SET last_action_at = ? WHERE channel_id = ? AND hash = ?")
+      .bind(Date.now(), channelId, hash)
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      push: true, // 무승부: 배당/포인트 그대로, 카드만 다시 뽑음
+      nextCard,
+      cumulativeMultiplier: Math.round(game.cumulative_multiplier * 100) / 100,
+      rounds: game.rounds,
+      highMultiplier: hiloMultiplierFor(nextCard, "high"),
+      lowMultiplier: hiloMultiplierFor(nextCard, "low"),
+      potentialPayout: Math.round(game.bet * game.cumulative_multiplier),
+    });
+  }
+
+  if (!won) {
+    await env.DB.prepare("DELETE FROM hilo_games WHERE channel_id = ? AND hash = ?").bind(channelId, hash).run();
+    await recordGameResult(env, {
+      channelId, hash, gameType: "hilo", result: "lose", profit: -game.bet,
+    });
+    return jsonResponse({
+      ok: true,
+      won: false,
+      nextCard,
+      bet: game.bet,
+      roundsCleared: game.rounds,
+      profit: -game.bet,
+    });
+  }
+
+  const newCumulative = game.cumulative_multiplier * roundMultiplier;
+  const newRounds = game.rounds + 1;
+
+  await env.DB
+    .prepare(`
+      UPDATE hilo_games
+      SET current_card = ?, cumulative_multiplier = ?, rounds = ?, last_action_at = ?
+      WHERE channel_id = ? AND hash = ?
+    `)
+    .bind(nextCard, newCumulative, newRounds, Date.now(), channelId, hash)
+    .run();
+
+  return jsonResponse({
+    ok: true,
+    won: true,
+    nextCard,
+    cumulativeMultiplier: Math.round(newCumulative * 100) / 100,
+    rounds: newRounds,
+    highMultiplier: hiloMultiplierFor(nextCard, "high"),
+    lowMultiplier: hiloMultiplierFor(nextCard, "low"),
+    potentialPayout: Math.round(game.bet * newCumulative),
+  });
+}
+
+// 회수(cash out): 지금까지 누적된 배율만큼 배당 받고 게임 종료
+async function handleHiloCashout(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+  const displayName = (body.displayName || "").trim();
+
+  if (!channelId || !hash) {
+    return jsonResponse({ ok: false, error: "channelId, hash가 필요합니다" }, 400);
+  }
+
+  const game = await env.DB
+    .prepare("SELECT * FROM hilo_games WHERE channel_id = ? AND hash = ?")
+    .bind(channelId, hash)
+    .first();
+  if (!game) {
+    return jsonResponse({ ok: false, error: "no_game", message: "진행 중인 게임이 없어요." });
+  }
+
+  if (game.rounds === 0) {
+    return jsonResponse({
+      ok: false,
+      error: "no_progress",
+      message: "아직 한 번도 맞추지 못했어요. 회수할 배당이 없어요.",
+    });
+  }
+
+  const payout = Math.round(game.bet * game.cumulative_multiplier);
+  const profit = payout - game.bet;
+
+  const { points, roomName } = await getUserPoints(env, channelId, hash);
+  const newPoints = points + payout;
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO users (channel_id, hash, points, display_name, room_name)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, hash) DO UPDATE SET points = excluded.points, display_name = excluded.display_name
+    `).bind(channelId, hash, newPoints, displayName || "", roomName || ""),
+    env.DB.prepare("DELETE FROM hilo_games WHERE channel_id = ? AND hash = ?").bind(channelId, hash),
+  ]);
+
+  await recordGameResult(env, {
+    channelId, hash, gameType: "hilo", result: "win", profit,
+  });
+
+  return jsonResponse({
+    ok: true,
+    payout,
+    profit,
+    rounds: game.rounds,
+    newPoints,
+  });
+}
+
+
+/* ============================================================
+   [5] 관리자 기능
+   담당 봇: bot-admin.js
+
+   엔드포인트: POST /admin/adjust, POST /admin/cancel-game
+
+   - ADMIN_HASHES([0]에 등록)에 있는 사람만 사용 가능
+   - 대상 지목은 닉네임 기준. 같은 방에 동명이인이 있으면 모호하므로
+     명령을 거부함 (관리자가 다시 시도하거나, 동명이인 문제를 직접 해결해야 함)
+   ============================================================ */
+
+// 포인트 지급/차감: !지급 {닉네임} {포인트} / !차감 {닉네임} {포인트}
+async function handleAdminAdjust(request, env) {
+  if (!checkAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const adminHash = (body.adminHash || "").trim();
+  const channelId = String(body.channelId || "").trim();
+  const targetName = (body.targetName || "").trim();
+  const amount = Number(body.amount); // 양수면 지급, 음수면 차감
+
+  if (!isAdmin(adminHash)) {
+    return jsonResponse({ ok: false, error: "not_admin", message: "관리자만 사용할 수 있어요." });
+  }
+
+  if (!channelId || !targetName || !Number.isFinite(amount) || amount === 0) {
+    return jsonResponse({ ok: false, error: "channelId, targetName, amount(0이 아닌 값)가 필요합니다" }, 400);
+  }
+
+  const candidates = await findUserByDisplayName(env, channelId, targetName);
+
+  if (candidates.length === 0) {
+    return jsonResponse({
+      ok: false,
+      error: "user_not_found",
+      message: `'${targetName}'님을 이 방에서 찾을 수 없어요. (아직 한 번도 채팅한 적 없으면 기록이 없어요)`,
+    });
+  }
+
+  if (candidates.length > 1) {
+    return jsonResponse({
+      ok: false,
+      error: "ambiguous",
+      message: `'${targetName}'이라는 이름이 ${candidates.length}명이라 특정할 수 없어요.`,
+    });
+  }
+
+  const target = candidates[0];
+  const newPoints = Math.max(0, target.points + amount);
+
+  await setUserPoints(env, channelId, target.hash, newPoints, targetName, target.roomName);
+
+  return jsonResponse({
+    ok: true,
+    targetName,
+    amount,
+    beforePoints: target.points,
+    afterPoints: newPoints,
+  });
+}
+
+// 진행중인 업다운 게임 강제종료: !강제종료 (몰수 없이 그냥 취소)
+async function handleAdminCancelGame(request, env) {
+  if (!checkAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const adminHash = (body.adminHash || "").trim();
+  const channelId = String(body.channelId || "").trim();
+
+  if (!isAdmin(adminHash)) {
+    return jsonResponse({ ok: false, error: "not_admin", message: "관리자만 사용할 수 있어요." });
+  }
+
+  if (!channelId) {
+    return jsonResponse({ ok: false, error: "channelId가 필요합니다" }, 400);
+  }
+
+  const game = await env.DB
+    .prepare("SELECT starter_name FROM updown_games WHERE channel_id = ?")
+    .bind(channelId)
+    .first();
+
+  if (!game) {
+    return jsonResponse({ ok: true, hadGame: false, message: "진행중인 게임이 없어요." });
+  }
+
+  await env.DB.prepare("DELETE FROM updown_games WHERE channel_id = ?").bind(channelId).run();
+
+  // 몰수 없이 그냥 취소 (관리자가 강제로 끄는 것이므로 포인트 손실 없음)
+  return jsonResponse({ ok: true, hadGame: true, starterName: game.starter_name });
+}
+
+
+/* ============================================================
+   [6] 웹 아이디 조회/변경 (D1 기반)
+   이용: 웹페이지(game.html)에서 /web/lookup, /web/change-id, /web/change-nickname 호출
+
+   목적: 카톡 밖의 웹페이지에서 본인 확인을 하기 위한 용도.
+    - 오구님이 D1의 web_ids 테이블에 초기 아이디(001, 002...)를 직접 심어둠
+    - 웹페이지는 그 아이디만 입력받아서, channelId+hash로 변환해 포인트/전적 등을 조회
+    - 웹페이지에서 로그인 후 본인이 직접 원하는 아이디/별칭으로 변경 가능
+   ============================================================ */
+
+const WEBID_PATTERN = /^[a-zA-Z0-9]{3,20}$/; // 영문/숫자 3~20자만 허용
+
+// 아이디로 channelId+hash 조회: 웹페이지에서 호출
+async function handleWebIdLookup(request, env, url) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const webId = (url.searchParams.get("webId") || "").trim();
+
+  if (!webId) {
+    return jsonResponse({ ok: false, error: "webId가 필요합니다" }, 400);
+  }
+
+  const row = await env.DB
+    .prepare("SELECT channel_id, hash, display_name FROM web_ids WHERE web_id = ?")
+    .bind(webId)
+    .first();
+
+  if (!row) {
+    return jsonResponse({ ok: false, error: "not_found", message: "등록되지 않은 아이디예요." });
+  }
+
+  return jsonResponse({ ok: true, channelId: row.channel_id, hash: row.hash, displayName: row.display_name });
+}
+
+// 웹 아이디 변경: 웹페이지에서 로그인 후 본인이 직접 요청
+async function handleWebIdChange(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const oldWebId = (body.oldWebId || "").trim();
+  const newWebId = (body.newWebId || "").trim();
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+
+  if (!oldWebId || !newWebId || !channelId || !hash) {
+    return jsonResponse({ ok: false, error: "oldWebId, newWebId, channelId, hash가 필요합니다" }, 400);
+  }
+
+  if (!WEBID_PATTERN.test(newWebId)) {
+    return jsonResponse({
+      ok: false,
+      error: "invalid_format",
+      message: "아이디는 영문/숫자 3~20자로만 만들 수 있어요.",
+    });
+  }
+
+  // 본인 확인
+  const oldEntry = await env.DB
+    .prepare("SELECT channel_id, hash, display_name FROM web_ids WHERE web_id = ?")
+    .bind(oldWebId)
+    .first();
+
+  if (!oldEntry || (oldEntry.channel_id || "").trim() !== channelId.trim() || (oldEntry.hash || "").trim() !== hash.trim()) {
+    return jsonResponse({ ok: false, error: "not_owner", message: "본인 확인에 실패했어요." }, 403);
+  }
+
+  // 새 아이디가 이미 있으면(본인 것이 아닌 이상) 거부
+  if (newWebId !== oldWebId) {
+    const taken = await env.DB.prepare("SELECT 1 FROM web_ids WHERE web_id = ?").bind(newWebId).first();
+    if (taken) {
+      return jsonResponse({
+        ok: false,
+        error: "already_taken",
+        message: `'${newWebId}'는 이미 다른 사람이 쓰고 있는 아이디예요.`,
+      });
+    }
+  }
+
+  await env.DB.prepare("DELETE FROM web_ids WHERE web_id = ?").bind(oldWebId).run();
+  await env.DB
+    .prepare("INSERT INTO web_ids (web_id, channel_id, hash, display_name) VALUES (?, ?, ?, ?)")
+    .bind(newWebId, channelId, hash, oldEntry.display_name)
+    .run();
+
+  return jsonResponse({ ok: true, newWebId });
+}
+
+// 웹 별칭(displayName) 변경: 웹페이지에서 로그인 후 본인이 직접 요청
+// 이 별칭은 web_ids 테이블에만 저장되며, 카톡 닉네임(users.display_name)과는 별개로 웹페이지 표시용으로만 쓰임.
+async function handleWebNicknameChange(request, env) {
+  if (!checkPublicAuth(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (e) {
+    return jsonResponse({ ok: false, error: "invalid json body" }, 400);
+  }
+
+  const webId = (body.webId || "").trim();
+  const newNickname = (body.newNickname || "").trim();
+  const channelId = String(body.channelId || "").trim();
+  const hash = (body.hash || "").trim();
+
+  if (!webId || !newNickname || !channelId || !hash) {
+    return jsonResponse({ ok: false, error: "webId, newNickname, channelId, hash가 필요합니다" }, 400);
+  }
+
+  if (newNickname.length < 1 || newNickname.length > 20) {
+    return jsonResponse({
+      ok: false,
+      error: "invalid_format",
+      message: "별칭은 1~20자로 입력해주세요.",
+    });
+  }
+
+  const entry = await env.DB
+    .prepare("SELECT channel_id, hash FROM web_ids WHERE web_id = ?")
+    .bind(webId)
+    .first();
+
+  if (!entry || (entry.channel_id || "").trim() !== channelId.trim() || (entry.hash || "").trim() !== hash.trim()) {
+    return jsonResponse({ ok: false, error: "not_owner", message: "본인 확인에 실패했어요." }, 403);
+  }
+
+  await env.DB
+    .prepare("UPDATE web_ids SET display_name = ? WHERE web_id = ?")
+    .bind(newNickname, webId)
+    .run();
+
+  return jsonResponse({ ok: true, newNickname });
+}
+
+
+/* ============================================================
+   [7] 라우터 - URL 경로별로 위 함수들을 연결
+   새 기능을 추가하면 이 아래에 if문 한 줄만 추가하면 됩니다.
+   ============================================================ */
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // CORS preflight 요청(OPTIONS)에 대한 응답. 브라우저가 실제 요청 전에 먼저 이걸 보내서
+    // "이 도메인에서 요청해도 되는지" 확인하는데, 여기서 허용 응답을 안 주면 실제 요청이 막힘.
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, x-api-token",
+        },
+      });
+    }
+
+    // ---- 출석체크 ----
+    if (request.method === "POST" && url.pathname === "/checkin") {
+      return handleCheckin(request, env);
+    }
+    if (request.method === "GET" && url.pathname === "/ranking") {
+      return handleRanking(request, env, url);
+    }
+    if (request.method === "GET" && url.pathname === "/points") {
+      return handleMyPoints(request, env, url);
+    }
+
+    // ---- 업다운 게임 ----
+    if (request.method === "POST" && url.pathname === "/updown/start") {
+      return handleUpdownStart(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/updown/guess") {
+      return handleUpdownGuess(request, env);
+    }
+
+    // ---- 전적 조회 ----
+    if (request.method === "GET" && url.pathname === "/stats") {
+      return handleStats(request, env, url);
+    }
+    if (request.method === "GET" && url.pathname === "/stats/ranking") {
+      return handleStatsRanking(request, env, url);
+    }
+
+    // ---- 슬롯머신 게임 ----
+    if (request.method === "POST" && url.pathname === "/slot/spin") {
+      return handleSlotSpin(request, env);
+    }
+
+    // ---- 포인트 송금 ----
+    if (request.method === "POST" && url.pathname === "/transfer") {
+      return handleTransfer(request, env);
+    }
+
+    // ---- 룰렛 게임 (웹 전용) ----
+    if (request.method === "POST" && url.pathname === "/roulette/spin") {
+      return handleRouletteSpin(request, env);
+    }
+
+    // ---- 하이로우 카드게임 (웹 전용) ----
+    if (request.method === "POST" && url.pathname === "/hilo/start") {
+      return handleHiloStart(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/hilo/guess") {
+      return handleHiloGuess(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/hilo/cashout") {
+      return handleHiloCashout(request, env);
+    }
+
+    // ---- 관리자 기능 ----
+    if (request.method === "POST" && url.pathname === "/admin/adjust") {
+      return handleAdminAdjust(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/admin/cancel-game") {
+      return handleAdminCancelGame(request, env);
+    }
+
+    // ---- 웹 아이디 조회/변경 ----
+    if (request.method === "GET" && url.pathname === "/web/lookup") {
+      return handleWebIdLookup(request, env, url);
+    }
+    if (request.method === "POST" && url.pathname === "/web/change-id") {
+      return handleWebIdChange(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/web/change-nickname") {
+      return handleWebNicknameChange(request, env);
+    }
+
+    // ---- (여기 아래에 새 기능 라우트 추가) ----
+
+    return jsonResponse({ ok: false, error: "not found" }, 404);
+  },
+};
